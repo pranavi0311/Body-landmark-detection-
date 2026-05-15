@@ -1,0 +1,182 @@
+import cv2
+import mediapipe as mp
+import numpy as np
+import time
+from collections import deque
+
+# ── MediaPipe Setup ───────────────────────────────────────────────────────────
+mp_pose    = mp.solutions.pose
+mp_drawing = mp.solutions.drawing_utils
+mp_styles  = mp.solutions.drawing_styles
+
+# ── Landmark Smoother (averages last N frames) ────────────────────────────────
+class LandmarkSmoother:
+    def __init__(self, window=5):
+        self.window  = window
+        self.history = {}   # {index: deque of (x,y,z)}
+
+    def smooth(self, landmarks):
+        smoothed = []
+        for i, lm in enumerate(landmarks):
+            if i not in self.history:
+                self.history[i] = deque(maxlen=self.window)
+            self.history[i].append((lm.x, lm.y, lm.z, lm.visibility))
+            avg_x   = np.mean([p[0] for p in self.history[i]])
+            avg_y   = np.mean([p[1] for p in self.history[i]])
+            avg_z   = np.mean([p[2] for p in self.history[i]])
+            avg_vis = np.mean([p[3] for p in self.history[i]])
+            smoothed.append((avg_x, avg_y, avg_z, avg_vis))
+        return smoothed
+
+# ── Improvement 1: Higher Resolution ─────────────────────────────────────────
+cap = cv2.VideoCapture(0)
+cap.set(cv2.CAP_PROP_FRAME_WIDTH,  1280)   # High resolution
+cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+cap.set(cv2.CAP_PROP_FPS, 30)
+
+# ── Improvement 6: Higher Confidence Threshold ───────────────────────────────
+pose = mp_pose.Pose(
+    model_complexity=2,                    # 0=fast, 1=balanced, 2=accurate
+    smooth_landmarks=True,                 # built-in smoothing
+    enable_segmentation=False,
+    min_detection_confidence=0.7,          # improved from 0.5
+    min_tracking_confidence=0.7
+)
+
+smoother      = LandmarkSmoother(window=5)
+prev_time     = time.time()
+snapshot_count = 0
+
+# Key landmarks that must be visible for full body check
+REQUIRED = [0, 11, 12, 23, 24, 27, 28]   # nose, shoulders, hips, ankles
+LABELS   = {
+    0:"Nose", 11:"L.Sho", 12:"R.Sho",
+    13:"L.Elb", 14:"R.Elb", 15:"L.Wri", 16:"R.Wri",
+    23:"L.Hip", 24:"R.Hip", 25:"L.Kne", 26:"R.Kne",
+    27:"L.Ank", 28:"R.Ank"
+}
+
+print("Improved Landmark Detection Started!")
+print("Press Q to quit | S to save snapshot")
+
+while True:
+    ret, frame = cap.read()
+    if not ret:
+        continue
+
+    h, w = frame.shape[:2]
+
+    # ── Improvement 2: Lighting Enhancement ──────────────────────────────────
+    lab   = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+    l, a, b = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    l     = clahe.apply(l)
+    lab   = cv2.merge((l, a, b))
+    frame = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+
+    # ── Improvement 4: Reduce Background Noise ───────────────────────────────
+    frame_clean = cv2.GaussianBlur(frame, (3, 3), 0)
+
+    # ── Process with MediaPipe ────────────────────────────────────────────────
+    rgb     = cv2.cvtColor(frame_clean, cv2.COLOR_BGR2RGB)
+    rgb.flags.writeable = False
+    results = pose.process(rgb)
+    rgb.flags.writeable = True
+
+    detected   = False
+    full_body  = False
+    warn_msg   = ""
+
+    if results.pose_landmarks:
+        raw_lm = results.pose_landmarks.landmark
+
+        # ── Improvement 3: Full Body Visibility Check ─────────────────────────
+        missing = [i for i in REQUIRED if raw_lm[i].visibility < 0.5]
+        full_body = len(missing) == 0
+        if not full_body:
+            missing_names = [LABELS.get(i, str(i)) for i in missing]
+            warn_msg = f"Move back! Missing: {', '.join(missing_names)}"
+
+        # ── Improvement 5: Apply Landmark Smoothing ───────────────────────────
+        smoothed = smoother.smooth(raw_lm)
+
+        detected = True
+
+        # Draw connections using original mediapipe drawing
+        mp_drawing.draw_landmarks(
+            frame,
+            results.pose_landmarks,
+            mp_pose.POSE_CONNECTIONS,
+            landmark_drawing_spec=mp_styles.get_default_pose_landmarks_style()
+        )
+
+        # Draw smoothed landmarks on top with custom style
+        for i, (sx, sy, sz, sv) in enumerate(smoothed):
+            px, py = int(sx * w), int(sy * h)
+            if sv > 0.5:
+                # Color: green if high confidence, yellow if medium
+                color = (0, 255, 0) if sv > 0.8 else (0, 255, 255)
+                cv2.circle(frame, (px, py), 6, color, -1)
+                cv2.circle(frame, (px, py), 2, (255, 255, 255), -1)
+                if i in LABELS:
+                    cv2.putText(frame, LABELS[i], (px + 6, py + 4),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1)
+
+        # Visibility confidence bar for key joints
+        bar_x = w - 180
+        cv2.rectangle(frame, (bar_x - 5, 45), (w - 5, 45 + len(LABELS) * 18 + 10),
+                      (0, 0, 0), -1)
+        cv2.putText(frame, "Visibility", (bar_x, 60),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 1)
+        for row, (idx, name) in enumerate(LABELS.items()):
+            vis   = raw_lm[idx].visibility
+            color = (0, 255, 0) if vis > 0.8 else (0, 255, 255) if vis > 0.5 else (0, 0, 255)
+            bar_w = int(vis * 80)
+            y_pos = 75 + row * 18
+            cv2.rectangle(frame, (bar_x, y_pos - 10), (bar_x + bar_w, y_pos), color, -1)
+            cv2.putText(frame, f"{name} {vis:.2f}", (bar_x + 85, y_pos - 1),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.38, (200, 200, 200), 1)
+
+    # ── FPS ───────────────────────────────────────────────────────────────────
+    curr_time = time.time()
+    fps       = int(1 / (curr_time - prev_time + 0.001))
+    prev_time = curr_time
+
+    # ── Top bar ───────────────────────────────────────────────────────────────
+    cv2.rectangle(frame, (0, 0), (w, 40), (0, 0, 0), -1)
+    status_color = (0, 255, 0) if detected else (0, 0, 255)
+    status_text  = "Pose Detected" if detected else "No Pose Detected"
+    cv2.putText(frame, f"Improved Landmark Detection  |  {status_text}",
+                (10, 27), cv2.FONT_HERSHEY_SIMPLEX, 0.7, status_color, 2)
+    cv2.putText(frame, f"FPS:{fps}", (w - 80, 27),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 1)
+
+    # ── Full body warning ─────────────────────────────────────────────────────
+    if detected and not full_body:
+        cv2.rectangle(frame, (0, 40), (w, 70), (0, 0, 180), -1)
+        cv2.putText(frame, warn_msg, (10, 62),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
+    elif detected and full_body:
+        cv2.rectangle(frame, (0, 40), (w, 70), (0, 100, 0), -1)
+        cv2.putText(frame, "Full body visible - All landmarks detected!",
+                    (10, 62), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
+
+    # ── Bottom bar ────────────────────────────────────────────────────────────
+    cv2.putText(frame, "Q = Quit | S = Snapshot",
+                (10, h - 15), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
+
+    cv2.imshow("Improved Body Landmark Detection", frame)
+
+    key = cv2.waitKey(1) & 0xFF
+    if key == ord('q'):
+        break
+    elif key == ord('s'):
+        fname = f"landmark_snapshot_{snapshot_count}.png"
+        cv2.imwrite(fname, frame)
+        print(f"Snapshot saved: {fname}")
+        snapshot_count += 1
+
+cap.release()
+pose.close()
+cv2.destroyAllWindows()
+print("Done!")

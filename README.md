@@ -18,3 +18,6 @@ For height/waist/shoulder width, you need all key points. The code flags missing
 Background clutter can confuse the model. A slight blur removes texture noise while keeping body edges sharp. Helps MediaPipe focus on you, not the wall behind.
 
 *Real use*: All these tricks are exactly what VITON, fashion apps use before they “warp” clothes onto body. Clean, stable landmarks = clothes fit correctly in AR.
+
+<img width="2888" height="1812" alt="IMG_20260515_142553" src="https://github.com/user-attachments/assets/32f120e8-d3c4-4260-83f4-7a9b54b4ec98" />
+<img width="2868" height="1516" alt="IMG_20260515_142620" src="https://github.com/user-attachments/assets/77d04033-06de-4a31-8420-e89c5b911971" />
